@@ -1405,19 +1405,10 @@ const CheckCard = ({
         </p>
       )}
 
-      <p className="text-[11px] text-muted-foreground mt-2">
-        Use the comment thread below to reply to the client.
-      </p>
-
-      {check.item_id && (
-        <div className="mt-4 pt-3 border-t border-border">
-          <ExerciseComments
-            itemId={check.item_id}
-            clientId={check.client_id}
-            onReplied={onUpdated}
-          />
-        </div>
-      )}
+      {/* There used to be a second copy of the thread here, under "Use the
+          comment thread below to reply". Left over from before the reply
+          moved under the video, it showed the same conversation twice in
+          one card (Maxime, 2026-12-02). */}
     </div>
   );
 };
