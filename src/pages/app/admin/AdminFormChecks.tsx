@@ -141,6 +141,24 @@ function buildGroups(items: GroupMember[]): Record<string, ItemGroup> {
 const ITEM_FIELDS =
   "program_items(custom_name,sets,reps,notes,group_name,week_id,program_weeks(week_number,programs(slug)))";
 
+/** The conversation an exercise belongs to: the block and the exercise
+ *  name without its [SECTION] prefix, case and spaces ignored. The same
+ *  exercise in two sessions of a block shares one thread (migration 039,
+ *  where the database builds the same key). Falls back to the row itself
+ *  when the block is unknown. */
+const exerciseThreadKey = (
+  pi: FormCheck["program_items"] | undefined | null,
+  itemId: string | null
+) => {
+  const slug = pi?.program_weeks?.programs?.slug;
+  const name = (pi?.custom_name ?? "")
+    .replace(/^\[[^\]]+\]\s*/, "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+  return slug && name ? `${slug}|${name}` : itemId ?? "";
+};
+
 type CommentRow = {
   id: string;
   item_id: string;
@@ -155,6 +173,8 @@ type CommentRow = {
 
 type Thread = {
   item_id: string;
+  /** See exerciseThreadKey: one card per exercise per block. */
+  key: string;
   exerciseName: string;
   /** What was prescribed on the exercise, shown above the conversation
    *  as on a form check: a question like "what is the difference" only
@@ -245,19 +265,27 @@ const AdminFormChecks = () => {
       ]);
       setChecks(rows);
 
-      // Group comments by item_id. Since they arrive sorted desc, first
-      // in list = most recent.
+      // One thread per exercise per block: the same exercise in two
+      // sessions of a block shares its conversation (migration 039), so it
+      // gets one card here too, not one per session. Same key as the
+      // database: the block, and the name without its [SECTION] prefix,
+      // case and spaces ignored. Comments arrive sorted desc, so the first
+      // of a group is the most recent; its row carries the card, and a
+      // reply typed there lands under the session last talked about.
       const byItem = new Map<string, CommentRow[]>();
       for (const c of allComments) {
-        if (!byItem.has(c.item_id)) byItem.set(c.item_id, []);
-        byItem.get(c.item_id)!.push(c);
+        const key = exerciseThreadKey(c.program_items, c.item_id);
+        if (!byItem.has(key)) byItem.set(key, []);
+        byItem.get(key)!.push(c);
       }
       const threadsOut: Thread[] = [];
-      for (const [item_id, cs] of byItem) {
+      for (const [key, cs] of byItem) {
         const last = cs[0];
+        const item_id = last.item_id;
         const clientMsg = cs.find((c) => c.author_role === "client");
         threadsOut.push({
           item_id,
+          key,
           exerciseName: cs[0]?.program_items?.custom_name ?? "Exercise",
           item: cs[0]?.program_items ?? null,
           clientId: clientMsg?.author_id ?? null,
@@ -368,12 +396,12 @@ const AdminFormChecks = () => {
       sec.items.push({ kind: "form_check", date: c.created_at, check: c });
       sec.totalCount++;
       if (c.created_at < sec.oldestDate) sec.oldestDate = c.created_at;
-      if (c.item_id) itemsWithPendingCheck.add(c.item_id);
+      if (c.item_id) itemsWithPendingCheck.add(exerciseThreadKey(c.program_items, c.item_id));
     }
     for (const t of threads) {
       if (!t.needsReply) continue;
       if (!t.clientId) continue;
-      if (itemsWithPendingCheck.has(t.item_id)) continue;
+      if (itemsWithPendingCheck.has(t.key)) continue;
       if (!map.has(t.clientId)) {
         map.set(t.clientId, {
           clientId: t.clientId,

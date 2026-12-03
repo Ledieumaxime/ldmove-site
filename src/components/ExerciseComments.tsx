@@ -88,22 +88,42 @@ async function notifyClientOfComment(
   }
 }
 
-// Upsert the current user's last_read_at for this item using ON CONFLICT.
+// Upsert the current user's last_read_at for these items using ON
+// CONFLICT: every row of the thread at once, since they are read together.
 // Goes through sbPost so an expired token gets refreshed + retried.
-async function markRead(userId: string, itemId: string) {
+async function markRead(userId: string, itemIds: string[]) {
+  const now = new Date().toISOString();
   try {
     await sbPost(
       "comment_reads?on_conflict=user_id,item_id",
-      {
-        user_id: userId,
-        item_id: itemId,
-        last_read_at: new Date().toISOString(),
-      },
+      itemIds.map((item_id) => ({ user_id: userId, item_id, last_read_at: now })),
       { merge: true }
     );
   } catch (e) {
     console.error("markRead", e);
   }
+}
+
+/** A row that shares this exercise's thread: the same exercise in another
+ *  session of the same block (see migration 039). */
+type ThreadItem = { id: string; week_number: number; week_title: string | null };
+
+/** The rows whose comments make up one thread, asked once per item and
+ *  remembered for the page: a session renders a thread per exercise. If
+ *  the lookup fails, the thread falls back to its own row, as before. */
+const threadItemsCache = new Map<string, Promise<ThreadItem[]>>();
+function threadItemsFor(itemId: string): Promise<ThreadItem[]> {
+  let p = threadItemsCache.get(itemId);
+  if (!p) {
+    p = sbPost<ThreadItem[]>("rpc/thread_item_ids", { p_item_id: itemId })
+      .then((rows) => (rows?.length ? rows : [{ id: itemId, week_number: 0, week_title: null }]))
+      .catch(() => {
+        threadItemsCache.delete(itemId);
+        return [{ id: itemId, week_number: 0, week_title: null }];
+      });
+    threadItemsCache.set(itemId, p);
+  }
+  return p;
 }
 
 const MAX_IMAGE_MB = 10;
@@ -224,7 +244,19 @@ const ExerciseComments = ({
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [lastReadAt, setLastReadAt] = useState<string | null>(null);
+  // When this user last read each row of the thread, by item id. A
+  // comment is unread when it is newer than the read mark of its own row.
+  const [readAt, setReadAt] = useState<Record<string, string>>({});
+  // The rows sharing this thread (this exercise in other sessions of the
+  // block). A message written under another session says which one.
+  const [threadItems, setThreadItems] = useState<ThreadItem[]>([]);
+  const threadIds = () =>
+    threadItems.length ? threadItems.map((t) => t.id) : [itemId];
+  const sessionLabel = (commentItemId: string) => {
+    if (commentItemId === itemId || threadItems.length < 2) return null;
+    const t = threadItems.find((x) => x.id === commentItemId);
+    return t ? `Session ${t.week_number}` : null;
+  };
   const [rewriting, setRewriting] = useState(false);
   // Keeps the draft as typed so one click can put it back: the rewrite
   // is a suggestion, and changing your mind should not mean retyping.
@@ -254,18 +286,23 @@ const ExerciseComments = ({
   const load = async () => {
     setLoading(true);
     try {
+      // One conversation per exercise in a block: the same exercise in
+      // other sessions shares this thread (Maxime, 2026-12-03).
+      const tItems = await threadItemsFor(itemId);
+      const ids = tItems.map((t) => t.id).join(",");
       const [rows, reads] = await Promise.all([
         sbGet<Comment[]>(
-          `exercise_comments?item_id=eq.${itemId}&select=*,profiles(first_name,last_name)&order=created_at.asc`
+          `exercise_comments?item_id=in.(${ids})&select=*,profiles(first_name,last_name)&order=created_at.asc`
         ),
         user
           ? sbGet<Read[]>(
-              `comment_reads?user_id=eq.${user.id}&item_id=eq.${itemId}&select=last_read_at&limit=1`
+              `comment_reads?user_id=eq.${user.id}&item_id=in.(${ids})&select=item_id,last_read_at`
             )
           : Promise.resolve([] as Read[]),
       ]);
+      setThreadItems(tItems);
       setComments(rows);
-      setLastReadAt(reads[0]?.last_read_at ?? null);
+      setReadAt(Object.fromEntries(reads.map((r) => [r.item_id, r.last_read_at])));
       setLoaded(true);
 
       // Sign the attachments in parallel: a thread with a handful of
@@ -339,8 +376,10 @@ const ExerciseComments = ({
     if (open) {
       (async () => {
         await load();
-        if (user) await markRead(user.id, itemId);
-        setLastReadAt(new Date().toISOString());
+        const ids = (await threadItemsFor(itemId)).map((t) => t.id);
+        if (user) await markRead(user.id, ids);
+        const now = new Date().toISOString();
+        setReadAt(Object.fromEntries(ids.map((id) => [id, now])));
       })();
     } else if (!loaded) {
       // Quick pre-load to know if there are unread ones (for the red dot)
@@ -440,8 +479,10 @@ const ExerciseComments = ({
         // Replying as the coach IS the review for any pending form
         // check on this exercise — flip them to reviewed in one shot
         // so the inbox doesn't surface the same exercise twice.
+        // The whole thread: the reply answers the exercise, whichever
+        // session the video was sent from.
         sbPatch(
-          `form_check_submissions?item_id=eq.${itemId}&status=eq.pending`,
+          `form_check_submissions?item_id=in.(${threadIds().join(",")})&status=eq.pending`,
           {
             status: "reviewed",
             reviewed_at: new Date().toISOString(),
@@ -457,7 +498,7 @@ const ExerciseComments = ({
         // `notifications` table, so nothing ever pushed.
         void notifyClientOfComment(itemId, clientId);
       }
-      markRead(user.id, itemId);
+      markRead(user.id, threadIds());
       // Replace the temp row with the canonical one from the server.
       await load();
       if (attachments.length) {
@@ -557,8 +598,9 @@ const ExerciseComments = ({
   // Compute unread count (comments by the OTHER party created after last_read_at)
   const unread = comments.filter((c) => {
     if (c.author_id === user?.id) return false;
-    if (!lastReadAt) return true;
-    return new Date(c.created_at).getTime() > new Date(lastReadAt).getTime();
+    const seen = readAt[c.item_id];
+    if (!seen) return true;
+    return new Date(c.created_at).getTime() > new Date(seen).getTime();
   }).length;
 
   const count = comments.length;
@@ -655,6 +697,11 @@ const ExerciseComments = ({
                 <span className="ml-1 text-[10px] text-muted-foreground uppercase">
                   {last.author_role}
                 </span>
+                {sessionLabel(last.item_id) && (
+                  <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
+                    · {sessionLabel(last.item_id)}
+                  </span>
+                )}
               </span>
               <span className="text-[10px] text-muted-foreground">
                 {new Date(last.created_at).toLocaleString("en-US", {
@@ -698,6 +745,11 @@ const ExerciseComments = ({
                     <span className="ml-1 text-[10px] text-muted-foreground uppercase">
                       {c.author_role}
                     </span>
+                    {sessionLabel(c.item_id) && (
+                      <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
+                        · {sessionLabel(c.item_id)}
+                      </span>
+                    )}
                   </span>
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] text-muted-foreground">
