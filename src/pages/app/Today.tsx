@@ -691,11 +691,11 @@ const Today = () => {
 
       {/* One full-width action, on a fade rather than in a floating card:
           the content slides under it instead of stopping at its edge. */}
-      <div className="sticky bottom-0 z-10 -mx-4 px-4 pt-6 pb-6 bg-gradient-to-t from-white from-60% to-transparent">
+      <div className="sticky bottom-0 z-10 -mx-4 px-4 pt-6 pb-6 bg-gradient-to-t from-surface from-60% to-transparent">
         <Button
           onClick={completeWorkout}
           disabled={completing}
-          className="w-full h-[50px] rounded-full gap-2 bg-foreground text-white hover:bg-foreground/90 text-base font-semibold"
+          className="w-full h-[50px] rounded-full gap-2 bg-foreground text-background hover:bg-foreground/90 text-base font-semibold"
         >
           {completing ? (
             <Loader2 size={16} className="animate-spin" />
