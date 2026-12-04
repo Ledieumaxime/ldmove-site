@@ -21,6 +21,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import {
+  sbGet,
   sbGetAll,
   sbPatch,
   sbPost,
@@ -30,6 +31,9 @@ import { sendPush } from "@/integrations/supabase/notify";
 import { notificationCopy } from "@/lib/notification-copy";
 import { stripSection } from "@/components/ProgramItemCard";
 import LazyVideo from "@/components/LazyVideo";
+import ExerciseSearchPopover, {
+  ExerciseSearchSelection,
+} from "@/components/ExerciseSearchPopover";
 import {
   blockStatsLabel,
   groupSetsLabel,
@@ -910,7 +914,11 @@ const Prescription = ({
     sets: item.sets,
     reps: item.reps ?? "",
     ...splitNotes(item.notes),
+    // The library exercise picked to replace this one; null keeps it.
+    exercise: null as ExerciseSearchSelection | null,
   });
+  // After a swap: the sessions of the block where the exercise changed.
+  const [swappedIn, setSwappedIn] = useState<number[]>([]);
 
   const shown = splitNotes(current.notes);
   const parts: string[] = [];
@@ -927,6 +935,7 @@ const Prescription = ({
       sets: current.sets,
       reps: current.reps ?? "",
       ...splitNotes(current.notes),
+      exercise: null,
     });
     setError(null);
     setEditing(true);
@@ -947,8 +956,42 @@ const Prescription = ({
         reps: draft.reps.trim() ? draft.reps.trim() : null,
         ...(notesChanged ? { notes: joinNotes(tempo, load, comment) } : {}),
       };
+      // A swap first finds the same exercise in the other sessions of the
+      // block, while the rows still carry the old name: an exercise too
+      // hard in session 1 is too hard in session 3, and renaming only one
+      // would also split the conversation the rows share (migration 039).
+      let swap: { custom_name: string; sessions: number[] } | null = null;
+      if (draft.exercise) {
+        const ex = draft.exercise;
+        const thread = await sbPost<{ id: string; week_number: number }[]>(
+          "rpc/thread_item_ids",
+          { p_item_id: itemId }
+        ).catch(() => []);
+        const ids = [...new Set([itemId, ...thread.map((t) => t.id)])];
+        const rows = await sbGet<{ id: string; custom_name: string | null }[]>(
+          `program_items?id=in.(${ids.join(",")})&select=id,custom_name`
+        );
+        // Each row keeps its own section ([WARMUP], [WORKOUT]).
+        const prefixOf = (n: string | null) => n?.match(/^\[[^\]]+\]\s*/)?.[0] ?? "";
+        await Promise.all(
+          rows.map((r) =>
+            sbPatch(`program_items?id=eq.${r.id}`, {
+              custom_name: `${prefixOf(r.custom_name)}${ex.name}`,
+              exercise_id: ex.id,
+              video_url: ex.video_url,
+            })
+          )
+        );
+        swap = {
+          custom_name: `${prefixOf(current.custom_name)}${ex.name}`,
+          sessions: thread.length
+            ? [...new Set(thread.map((t) => t.week_number))]
+            : [current.program_weeks?.week_number].filter((n): n is number => n != null),
+        };
+      }
       await sbPatch(`program_items?id=eq.${itemId}`, patch);
-      setCurrent({ ...current, ...patch });
+      setCurrent({ ...current, ...patch, ...(swap ? { custom_name: swap.custom_name } : {}) });
+      if (swap) setSwappedIn(swap.sessions);
       setEditing(false);
     } catch (e) {
       setError(String(e));
@@ -981,6 +1024,17 @@ const Prescription = ({
         <p className="text-[10px] font-bold uppercase text-muted-foreground mb-2">
           Prescribed
         </p>
+        <div className="mb-2">
+          <span className="block text-[10px] uppercase text-muted-foreground mb-0.5">
+            Exercise
+          </span>
+          <ExerciseSearchPopover
+            value={draft.exercise?.name ?? stripSection(current.custom_name)}
+            placeholder="Search the library…"
+            onSelect={(e) => setDraft((d) => ({ ...d, exercise: e }))}
+            size="sm"
+          />
+        </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2">
           {/* Empty means "not prescribed", not 0. */}
           <label className="min-w-0">
@@ -1026,8 +1080,11 @@ const Prescription = ({
           </Button>
         </div>
         <p className="text-[10px] text-muted-foreground mt-2">
-          Applies to the current block. The client sees it next time they
-          open the app; what they already logged is untouched.
+          {draft.exercise
+            ? "The new exercise replaces this one in every session of the block where it appears. "
+            : "Applies to the current block. "}
+          The client sees it next time they open the app; what they already
+          logged is untouched.
         </p>
       </div>
     );
@@ -1087,6 +1144,17 @@ const Prescription = ({
           </button>
         </div>
       </div>
+      {swappedIn.length > 0 && !members && (
+        <p className="text-sm font-semibold">{stripSection(current.custom_name)}</p>
+      )}
+      {swappedIn.length > 0 && (
+        <p className="text-[11px] text-muted-foreground mb-1">
+          Replaces {stripSection(item.custom_name)}
+          {swappedIn.length > 1
+            ? ` in Sessions ${swappedIn.slice(0, -1).join(", ")} and ${swappedIn[swappedIn.length - 1]}`
+            : ""}
+        </p>
+      )}
       {members ? (
         <ol className="space-y-1 mt-1.5">
           {members.map((m, i) => {
