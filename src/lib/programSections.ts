@@ -153,17 +153,17 @@ export function blockAccent(
 
   if (section.toUpperCase().includes("WARM")) {
     return {
-      tick: "hsl(200 85% 52%)",
-      label: "hsl(200 80% 33%)",
-      chain: "hsl(200 85% 52%)",
+      tick: "hsl(var(--warmup-tick, 200 85% 52%))",
+      label: "hsl(var(--warmup-label, 200 80% 33%))",
+      chain: "hsl(var(--warmup-tick, 200 85% 52%))",
       chained,
       note,
     };
   }
   return {
-    tick: "hsl(0 72% 51%)",
-    label: "hsl(0 68% 40%)",
-    chain: "hsl(0 72% 51%)",
+    tick: "hsl(var(--workout-tick, 0 72% 51%))",
+    label: "hsl(var(--workout-label, 0 68% 40%))",
+    chain: "hsl(var(--workout-tick, 0 72% 51%))",
     chained,
     note,
   };
